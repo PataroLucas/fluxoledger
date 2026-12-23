@@ -1,0 +1,6 @@
+{
+  "transacao": [
+    {"id": "T1", "type": "deposito", "value": 150.50, "currency": "BRL"},
+    {"id": "T2", "type": "saque", "value": 40, "currency": "BRL"}
+  ]
+}
