@@ -171,7 +171,7 @@ Para adicionar um formato legado, implemente `ImportadorTransacoes` e registre o
 
 Os testes puros cobrem importadores legados, validação nova e associação. BatchStoreTest e ReconcileIntegrationTest exercitam a persistência PostgreSQL; o ambiente precisa fornecer DATABASE_URL e não pode pular esses testes.
 
-O [GitHub Actions](https://github.com/PataroLucas/fluxoledger/actions) sobe o banco com Docker Compose e executa `mvn verify` em pushes e pull requests.
+O [GitHub Actions](https://github.com/PataroLucas/fluxoledger/actions) usa Java 17 e 21 e executa `mvn clean verify` com PostgreSQL descartável em pushes e pull requests. O fluxo exige os testes de persistência, conciliação, paginação e comparação e disponibiliza o JAR compilado como artefato. Para rodar a CLI a partir de classes ou do JAR, inclua as dependências Maven no classpath.
 
 ## Escopo do protótipo
 
