@@ -8,11 +8,105 @@ CLI Java 17 para importar transações e conciliar snapshots independentes de ex
 
 ## Como funciona
 
-O comando legado de um arquivo continua disponível. O novo subcomando reconcile valida cada linha dos dois lados, concilia por vínculo explícito ou chave de referência e persiste lotes, decisões e totais isolados do armazenamento legado.
+1. **Importar.** O FluxoLedger lê o CSV do extrato e o JSON do ERP em lotes separados. Cada linha recebe uma posição para que a decisão possa ser rastreada até o arquivo de origem.
+2. **Conciliar.** O motor procura primeiro o vínculo explícito pelo ID externo. Quando ele não é informado, tenta uma associação única por referência, data e tipo. O relatório identifica correspondências, diferenças, ausências, ambiguidades e duplicatas.
+3. **Consultar e corrigir.** Cada execução tem um UUID. A CLI pode listar execuções, recuperar o relatório armazenado ou comparar uma correção vinculada com sua predecessora. O mesmo par de arquivos reutiliza a execução existente.
 
 ![Fluxo visual de importação e persistência de transações financeiras](docs/importacao.svg)
 
-As entradas de demonstração são sintéticas: [extrato CSV](examples/extrato.csv) e [ERP JSON](examples/interno.json). Estrutura inválida aborta; linha legível com campo inválido permanece como INVALID no relatório.
+As entradas de demonstração são sintéticas: [extrato CSV](examples/extrato.csv) e [ERP JSON](examples/interno.json). Um arquivo estruturalmente inválido interrompe a execução. Uma linha legível com campo inválido aparece como `INVALID` no relatório. A CLI também aceita o modo legado de um único arquivo, com busca interativa por ID.
+
+## Executar localmente
+
+Use Java 17 ou 21 e Maven. Para conciliar e consultar relatórios, use também Docker com Compose e `jq`. Execute os comandos a partir da raiz do repositório, em Bash ou outro shell compatível.
+
+### Compilar e preparar o comando
+
+```bash
+mvn -B compile dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+run_ledger() {
+  java -cp "target/classes:$(cat target/cp.txt)" app.LeitorTransacoes "$@"
+}
+```
+
+### Subir o PostgreSQL para conciliação
+
+```bash
+export COMPOSE_PROJECT_NAME=fl_demo_$$ FL_PG_PORT=5434
+docker compose up -d --wait
+export DATABASE_URL="jdbc:postgresql://127.0.0.1:$FL_PG_PORT/fluxoledger"
+export DATABASE_USER=app DATABASE_PASSWORD=local-dev
+```
+
+A porta do PostgreSQL fica presa a `127.0.0.1`. Escolha outro valor de `FL_PG_PORT` se `5434` estiver ocupada. As credenciais do exemplo são locais. Ao terminar, `docker compose down` encerra o banco e preserva o volume.
+
+## Conciliar dois snapshots
+
+Com `run_ledger` definido e o PostgreSQL conectado, gere o relatório com os arquivos sintéticos:
+
+```bash
+run_ledger reconcile --external examples/extrato.csv --internal examples/interno.json \
+  --out target/conciliacao.json
+run_id=$(jq -er '.runId' target/conciliacao.json)
+run_ledger report --run "$run_id" --out target/recuperada.json
+cmp target/conciliacao.json target/recuperada.json
+```
+
+O relatório esperado tem nove itens. Se repetir `reconcile` com os mesmos arquivos e sem `--previous`, a CLI reutiliza o mesmo `runId`. `report` recupera o JSON salvo sem precisar dos arquivos de entrada.
+
+Para listar execuções disponíveis, use `run_ledger runs` (20 mais recentes) ou `run_ledger runs --limit 50` (1–100). A saída continua sendo um array JSON com somente `runId`, `createdAt` UTC, `previousRunId` e `ruleVersion`. Para buscar a página anterior, passe o UUID da última linha recebida: `run_ledger runs --limit 50 --before UUID`; a âncora não aparece na página seguinte. A ordenação usa `created_at DESC, id DESC`, então páginas não repetem nem perdem execuções quando timestamps empatam. Uma página sem resultados retorna `[]`. Use um UUID listado em `run_ledger report --run UUID --out arquivo.json`. O comando `runs` consulta `runs` em modo somente leitura, resolve âncora e página no mesmo snapshot e não cria nem migra schema. UUID malformado retorna `INVALID_INPUT`; UUID válido ausente retorna `RUN_NOT_FOUND`; falha de banco/schema retorna `RUNS_UNAVAILABLE`, sem detalhes internos.
+
+### Comparar uma correção
+
+Crie uma cópia do JSON do ERP com o valor do item `I2` corrigido. Use `--previous` para vincular a nova execução ao relatório original.
+
+```bash
+jq '(.lancamento[] | select(.id == "I2") | .value) = 20' \
+  examples/interno.json > target/interno-corrigido.json
+run_ledger reconcile --external examples/extrato.csv --internal target/interno-corrigido.json \
+  --previous "$run_id" --out target/correcao.json
+corrected_id=$(jq -er '.runId' target/correcao.json)
+run_ledger compare --run "$corrected_id"
+```
+
+A resposta informa `previousNet`, `currentNet` e `delta` como strings decimais exatas por lado e moeda. Na amostra, o líquido BRL interno cai de `118,00` para `116,00`, diferença de `−2,00`. Uma combinação ausente em uma das execuções vale zero. Uma execução inexistente retorna `RUN_NOT_FOUND`; uma execução sem predecessora retorna `PREVIOUS_RUN_NOT_FOUND`.
+
+Para adicionar um formato legado, implemente `ImportadorTransacoes` e registre o importador em [META-INF/services](src/main/resources/META-INF/services/app.ImportadorTransacoes).
+
+## Exemplo legado
+
+Conteúdo de um CSV:
+
+```csv
+id,type,value,currency
+T1,deposito,150.50,BRL
+T2,saque,40,BRL
+```
+
+O mesmo conteúdo JSON:
+
+```json
+{
+  "transacao": [
+    {"id": "T1", "type": "deposito", "value": 150.50, "currency": "BRL"},
+    {"id": "T2", "type": "saque", "value": 40, "currency": "BRL"}
+  ]
+}
+```
+
+| ID | Tipo normalizado | Valor | Moeda |
+| --- | --- | ---: | --- |
+| T1 | DEPOSITO | 150,50 | BRL |
+| T2 | SAQUE | 40,00 | BRL |
+
+Para consultar o CSV de exemplo sem banco, digite `T1` quando a CLI pedir o ID:
+
+```bash
+env -u DATABASE_URL java -cp "target/classes:$(cat target/cp.txt)" \
+  app.LeitorTransacoes src/test/resources/transacoes.csv
+```
+
+Com `DATABASE_URL` configurada, o mesmo modo legado persiste o arquivo por ID em `transactions`. A busca interativa continua usando a lista em memória do arquivo atual.
 
 ## Arquitetura
 
@@ -36,17 +130,18 @@ flowchart TB
     legacy -->|"UPSERT legado por ID"| db
     batches --> db
     results --> db
-    domain -.->|"Dados inválidos"| invalid["Interromper importação"]
-    store -.->|"Falha SQL"| rollback["ROLLBACK"]
+    reader -.->|"Arquivo estruturalmente inválido"| invalid["Interromper importação"]
+    results -.->|"Falha SQL"| rollback["ROLLBACK"]
 ```
 
 | Componente | Responsabilidade |
 | --- | --- |
-| LeitorTransacoes | Preservar o modo legado e oferecer reconcile/report |
+| LeitorTransacoes | Roteamento da CLI para importação legada, `reconcile`, `runs`, `report` e `compare` |
 | LeitorLote | Ler os dois lados, guardar posição e classificar linhas inválidas sem perder o lote |
 | Conciliador | Associar por transacaoId explícito e depois por reference, data e tipo |
 | BatchStore | Persistir os snapshots com digest e deduplicação por origem |
 | ReconcileStore | Persistir decisões, membros, totais e JSON recuperável |
+| RunCatalog e RunComparator | Listar execuções e comparar os líquidos por moeda em consultas de leitura |
 | TransactionStore | Manter o armazenamento legado por ID separado |
 
 ## Modelagem de domínio e dados
@@ -112,64 +207,17 @@ Veja [LeitorLote](src/main/java/app/LeitorLote.java), [Conciliador](src/main/jav
 
 O modo reconcile lê os dois arquivos antes de abrir a transação. Lotes, decisões, membros e totais são gravados juntos; a escrita do relatório usa arquivo temporário e move atômico. Se a escrita do arquivo falhar depois do commit, report recupera o JSON armazenado pelo runId.
 
-## Executar localmente
-
-Pré-requisitos: Java 17+, Maven e Docker com Compose.
-
-```bash
-docker compose up -d --wait
-export DATABASE_URL=jdbc:postgresql://localhost:5434/fluxoledger
-export DATABASE_USER=app DATABASE_PASSWORD=local-dev
-mvn test
-mvn compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
-java -cp "target/classes:$(cat classpath.txt)" app.LeitorTransacoes src/test/resources/transacoes.csv
-```
-
-O PostgreSQL usa volume persistente e porta padrão 5434, parametrizável com FL_PG_PORT. O comando legado pode rodar sem banco; reconcile exige DATABASE_URL.
-
-## Exemplo legado
-
-Conteúdo de um CSV:
-
-```csv
-id,type,value,currency
-T1,deposito,150.50,BRL
-T2,saque,40,BRL
-```
-
-O mesmo conteúdo JSON:
-
-```json
-{
-  "transacao": [
-    {"id": "T1", "type": "deposito", "value": 150.50, "currency": "BRL"},
-    {"id": "T2", "type": "saque", "value": 40, "currency": "BRL"}
-  ]
-}
-```
-
-| ID | Tipo normalizado | Valor | Moeda |
-| --- | --- | ---: | --- |
-| T1 | DEPOSITO | 150,50 | BRL |
-| T2 | SAQUE | 40,00 | BRL |
-
-Após a importação com PostgreSQL, a saída informa que duas transações foram persistidas. Digite `T1` no terminal para consultar o registro importado. A busca interativa usa a lista em memória do arquivo atual.
-
-## Conciliar dois snapshots
-
-Com PostgreSQL disponível, execute `mvn compile dependency:build-classpath -Dmdep.outputFile=target/cp.txt` e defina no shell `run_ledger() { java -cp "target/classes:$(cat target/cp.txt)" app.LeitorTransacoes "$@"; }`. Rode `run_ledger reconcile --external examples/extrato.csv --internal examples/interno.json --out target/conciliacao.json`. Depois obtenha runId com `jq -r .runId target/conciliacao.json`, repita a conciliação para outro arquivo e compare com `cmp`; recupere com `run_ledger report --run "$run_id" --out target/recuperada.json`.
-
-Para listar execuções disponíveis, use `run_ledger runs` (20 mais recentes) ou `run_ledger runs --limit 50` (1–100). A saída continua sendo um array JSON com somente `runId`, `createdAt` UTC, `previousRunId` e `ruleVersion`. Para buscar a página anterior, passe o UUID da última linha recebida: `run_ledger runs --limit 50 --before UUID`; a âncora não aparece na página seguinte. A ordenação usa `created_at DESC, id DESC`, então páginas não repetem nem perdem execuções quando timestamps empatam. Uma página sem resultados retorna `[]`. Use um UUID listado em `run_ledger report --run UUID --out arquivo.json`. O comando `runs` consulta `runs` em modo somente leitura, resolve âncora e página no mesmo snapshot e não cria nem migra schema. UUID malformado retorna `INVALID_INPUT`; UUID válido ausente retorna `RUN_NOT_FOUND`; falha de banco/schema retorna `RUNS_UNAVAILABLE`, sem detalhes internos.
-
-O caso sintético cobre vínculo explícito, diferenças de valor/moeda, ausências, ambiguidade, duplicata idêntica e linha inválida. O relatório esperado contém nove itens. O mesmo par reutiliza o run; uma correção de um arquivo passa `--previous RUN_UUID`.
-
-Para comparar uma correção com o run indicado em `previous_run`, execute `run_ledger compare --run UUID`. A resposta informa `previousNet`, `currentNet` e `delta` como strings decimais exatas, por lado e moeda; uma combinação ausente em um dos runs vale zero. O comando é somente leitura e usa um snapshot consistente. Um run inexistente retorna `RUN_NOT_FOUND`; um run sem predecessor retorna `PREVIOUS_RUN_NOT_FOUND`.
-
-Para adicionar um formato legado, implemente `ImportadorTransacoes` e registre o importador em [META-INF/services](src/main/resources/META-INF/services/app.ImportadorTransacoes).
-
 ## Testes e integração contínua
 
-Os testes puros cobrem importadores legados, validação nova e associação. BatchStoreTest e ReconcileIntegrationTest exercitam a persistência PostgreSQL; o ambiente precisa fornecer DATABASE_URL e não pode pular esses testes.
+Para testar a persistência e os comandos de consulta, aponte a suíte para um banco de teste separado. Os comandos abaixo assumem que o Compose está rodando no mesmo terminal.
+
+```bash
+test_db="fl_test_$(date +%s)_$$"
+docker compose exec -T postgres createdb -U "$DATABASE_USER" "$test_db"
+DATABASE_URL="jdbc:postgresql://127.0.0.1:$FL_PG_PORT/$test_db" mvn -B clean verify
+```
+
+Os testes sem banco cobrem importação, precisão decimal e regras de associação. Com PostgreSQL, a suíte cobre persistência, conciliação, paginação de `runs` e comparação por moeda.
 
 O [GitHub Actions](https://github.com/PataroLucas/fluxoledger/actions) usa Java 17 e 21 e executa `mvn clean verify` com PostgreSQL descartável em pushes e pull requests. O fluxo exige os testes de persistência, conciliação, paginação e comparação e disponibiliza o JAR compilado como artefato. Para rodar a CLI a partir de classes ou do JAR, inclua as dependências Maven no classpath.
 
