@@ -8,4 +8,9 @@ interface ImportadorTransacoes {
   boolean suporta(Path arquivo);
 
   List<Transacao> importar(Path arquivo) throws IOException;
+
+  default List<LinhaLote> importarLote(Path arquivo, LadoLote lado) throws IOException {
+    if (!suporta(arquivo)) throw new IOException("Formato não suportado pelo importador");
+    return LeitorLote.ler(arquivo, lado);
+  }
 }

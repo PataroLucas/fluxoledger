@@ -1,0 +1,9 @@
+{"lancamento":[
+  {"id":"X1","transacaoId":"X1","type":"DEPOSITO","value":100,"currency":"BRL","date":"2026-12-01","reference":"R1"},
+  {"id":"I2","transacaoId":"X2","type":"SAQUE","value":18,"currency":"BRL","date":"2026-12-01","reference":"R2"},
+  {"id":"I3","transacaoId":"X3","type":"DEPOSITO","value":10,"currency":"BRL","date":"2026-12-01","reference":"R3"},
+  {"id":"I5a","type":"DEPOSITO","value":5,"currency":"BRL","date":"2026-12-02","reference":"R5"},
+  {"id":"I5b","type":"DEPOSITO","value":6,"currency":"BRL","date":"2026-12-02","reference":"R5"},
+  {"id":"I7","type":"DEPOSITO","value":8,"currency":"BRL","date":"2026-12-02","reference":"R7"},
+  {"id":"I8","type":"DEPOSITO","value":7,"currency":"BRL","date":"2026-12-02","reference":"R8"}
+]}

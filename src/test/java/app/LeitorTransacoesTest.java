@@ -34,6 +34,17 @@ class LeitorTransacoesTest {
   }
 
   @Test
+  void existingProvidersAlsoReadNewBatchSides() throws Exception {
+    var csv = java.nio.file.Files.createTempFile("external", ".csv");
+    try {
+      java.nio.file.Files.writeString(csv, "id,type,value,currency,date,reference\nX1,DEPOSITO,10,BRL,2026-12-01,R1\n");
+      var importer = ServiceLoader.load(ImportadorTransacoes.class).stream()
+          .map(ServiceLoader.Provider::get).filter(candidate -> candidate.suporta(csv)).findFirst().orElseThrow();
+      assertEquals(1, importer.importarLote(csv, LadoLote.EXTERNAL).size());
+    } finally { java.nio.file.Files.deleteIfExists(csv); }
+  }
+
+  @Test
   void importJsonTransactions() throws Exception {
     var arquivo = Path.of(getClass().getResource("/transacoes.json").toURI());
     List<Transacao> transacoes = new ImportadorJson().importar(arquivo);

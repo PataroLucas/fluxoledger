@@ -3,8 +3,14 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
     env:
-      DATABASE_URL: jdbc:postgresql://localhost:5434/fluxoledger
+      COMPOSE_PROJECT_NAME: fl_ci_${{ matrix.java }}
+      FL_PG_PORT: 15434
+      DATABASE_URL: jdbc:postgresql://localhost:15434/fluxoledger
       DATABASE_USER: app
       DATABASE_PASSWORD: local-dev
     steps:
@@ -12,9 +18,17 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: ${{ matrix.java }}
           cache: maven
       - run: docker compose up -d --wait
       - run: mvn -B verify
+      - name: Require PostgreSQL tests to run
+        run: |
+          test -f target/surefire-reports/app.BatchStoreTest.txt
+          test -f target/surefire-reports/app.ReconcileIntegrationTest.txt
+          if grep -R -E 'skipped="[1-9][0-9]*"' target/surefire-reports/TEST-*.xml; then
+            echo 'A PostgreSQL test was skipped.'
+            exit 1
+          fi
       - if: always()
         run: docker compose down -v
