@@ -2,17 +2,17 @@
 
 [![Java CI](https://github.com/PataroLucas/fluxoledger/actions/workflows/ci.yml/badge.svg)](https://github.com/PataroLucas/fluxoledger/actions/workflows/ci.yml)
 
-Motor de importação de transações financeiras em Java 17, com suporte a CSV e JSON, validação de regras monetárias, modelagem de divergências para conciliação e armazenamento transacional em PostgreSQL.
+CLI Java 17 para importar transações e conciliar snapshots independentes de extrato e ERP, preservar decisões por lote e exportar relatório reproduzível.
 
 **Java 17 · Jackson · ServiceLoader · JDBC · PostgreSQL · Docker Compose · JUnit 5 · Maven**
 
 ## Como funciona
 
-O programa recebe um arquivo de transações, seleciona o importador compatível, converte os registros para o modelo de domínio e valida os dados. Com PostgreSQL configurado, os registros são persistidos em lote antes de serem exibidos no terminal.
+O comando legado de um arquivo continua disponível. O novo subcomando reconcile valida cada linha dos dois lados, concilia por vínculo explícito ou chave de referência e persiste lotes, decisões e totais isolados do armazenamento legado.
 
 ![Fluxo visual de importação e persistência de transações financeiras](docs/importacao.svg)
 
-O exemplo utiliza os registros sintéticos do [arquivo de demonstração](src/test/resources/transacoes.csv). Uma importação inválida interrompe o processamento antes da persistência. Se uma operação SQL falhar, o lote sofre rollback.
+As entradas de demonstração são sintéticas: [extrato CSV](examples/extrato.csv) e [ERP JSON](examples/interno.json). Estrutura inválida aborta; linha legível com campo inválido permanece como INVALID no relatório.
 
 ## Arquitetura
 
@@ -21,33 +21,33 @@ flowchart TB
     file["Arquivo CSV ou JSON"] --> cli["LeitorTransacoes · CLI"]
     subgraph java["Aplicação Java"]
         direction TB
-        cli --> loader["ServiceLoader"]
-        loader -->|"CSV"| csv["ImportadorCsv"]
-        loader -->|"JSON"| json["ImportadorJson · Jackson"]
-        csv --> domain["Transacao · regras monetárias"]
-        json --> domain
-        domain -->|"Lista validada"| imported["Lote de transações"]
-        imported -->|"DATABASE_URL definida"| store["TransactionStore · JDBC"]
-        imported -->|"Sem DATABASE_URL"| terminal["Terminal · busca por ID"]
-        store -->|"Após commit"| terminal
+        cli --> loader["ServiceLoader · comando legado"]
+        cli -->|"reconcile"| reader["LeitorLote · valida cada linha"]
+        loader -->|"CSV/JSON legado"| legacy["TransactionStore"]
+        reader --> domain["Conciliador determinístico"]
+        domain --> batches["BatchStore · lotes e linhas"]
+        domain --> results["ReconcileStore · runs, itens e totais"]
     end
     subgraph compose["Docker Compose"]
         db[("PostgreSQL 17")]
         data[("Volume persistente")]
         db --- data
     end
-    store -->|"UPSERT em lote"| db
+    legacy -->|"UPSERT legado por ID"| db
+    batches --> db
+    results --> db
     domain -.->|"Dados inválidos"| invalid["Interromper importação"]
     store -.->|"Falha SQL"| rollback["ROLLBACK"]
 ```
 
 | Componente | Responsabilidade |
 | --- | --- |
-| LeitorTransacoes | Receber o arquivo, localizar importador, exibir transações e consultar um ID |
-| ServiceLoader | Descobrir importadores registrados sem alterar o fluxo principal |
-| ImportadorCsv e ImportadorJson | Interpretar os formatos e construir os objetos de domínio |
-| Transacao, Lancamento e Divergencia | Modelar os registros financeiros e regras de valores e moedas |
-| TransactionStore | Criar a tabela, persistir o lote via JDBC e consultar por ID |
+| LeitorTransacoes | Preservar o modo legado e oferecer reconcile/report |
+| LeitorLote | Ler os dois lados, guardar posição e classificar linhas inválidas sem perder o lote |
+| Conciliador | Associar por transacaoId explícito e depois por reference, data e tipo |
+| BatchStore | Persistir os snapshots com digest e deduplicação por origem |
+| ReconcileStore | Persistir decisões, membros, totais e JSON recuperável |
+| TransactionStore | Manter o armazenamento legado por ID separado |
 
 ## Modelagem de domínio e dados
 
@@ -88,7 +88,7 @@ classDiagram
     Divergencia --> Lancamento
 ```
 
-A tabela persistida atualmente é `transactions`. Os lançamentos e as divergências já estão representados no domínio Java, enquanto sua persistência e o fluxo completo de conciliação são evoluções previstas.
+A tabela legada transactions mantém a semântica de atualização por ID, isolada do novo fluxo. Novas tabelas batches, batch_rows, runs, results, result_members e run_totals guardam cada lado e a decisão versionada.
 
 ```mermaid
 erDiagram
@@ -102,46 +102,15 @@ erDiagram
 
 - `BigDecimal` preserva a precisão decimal, com validação da escala conforme a moeda e sem arredondamento automático
 - Transações exigem ID, tipo, valor positivo e moeda válida
-- O ID é a chave primária do PostgreSQL. Uma nova importação com o mesmo ID atualiza o registro existente por meio de `ON CONFLICT DO UPDATE`
+- O ID continua sendo a chave primária do armazenamento legado; IDs iguais em fontes novas permanecem em lotes distintos
+- Digests SHA-256 e unicidade por fonte/parser/formato tornam a gravação idempotente
+- Duplicata idêntica mantém uma linha canônica e evidencia extras; conteúdo conflitante sai do cálculo
 
-Veja as classes [Transacao](src/main/java/app/Transacao.java), [Divergencia](src/main/java/app/Divergencia.java) e [TransactionStore](src/main/java/app/TransactionStore.java).
+Veja [LeitorLote](src/main/java/app/LeitorLote.java), [Conciliador](src/main/java/app/Conciliador.java), [BatchStore](src/main/java/app/BatchStore.java) e [ReconcileStore](src/main/java/app/ReconcileStore.java).
 
 ## Fluxo de importação
 
-```mermaid
-sequenceDiagram
-    actor U as Terminal
-    participant L as LeitorTransacoes
-    participant I as Importador selecionado
-    participant S as TransactionStore
-    participant DB as PostgreSQL
-
-    U->>L: Caminho do arquivo
-    L->>L: Descobrir importador compatível
-    L->>I: Importar CSV ou JSON
-    I->>I: Ler e validar transações
-    alt Arquivo ou registro inválido
-        I-->>L: Exceção
-        L-->>U: Erro de importação
-    else Lote válido
-        I-->>L: Lista de transações
-        opt DATABASE_URL configurada
-            L->>S: save(lista)
-            S->>DB: BEGIN
-            S->>DB: UPSERT em lote por ID
-            alt Lote gravado
-                S->>DB: COMMIT
-                S-->>L: Persistência concluída
-            else Falha SQL
-                S->>DB: ROLLBACK
-                S-->>L: Exceção, encerra execução
-            end
-        end
-        Note over L,U: Em caso de sucesso, exibe a lista e aceita busca por ID no terminal.
-    end
-```
-
-A escrita só começa após a leitura e validação do arquivo. A transação JDBC desativa o autocommit para executar o lote e chama `commit()` ao final ou `rollback()` diante de uma exceção SQL.
+O modo reconcile lê os dois arquivos antes de abrir a transação. Lotes, decisões, membros e totais são gravados juntos; a escrita do relatório usa arquivo temporário e move atômico. Se a escrita do arquivo falhar depois do commit, report recupera o JSON armazenado pelo runId.
 
 ## Executar localmente
 
@@ -156,9 +125,9 @@ mvn compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
 java -cp "target/classes:$(cat classpath.txt)" app.LeitorTransacoes src/test/resources/transacoes.csv
 ```
 
-O PostgreSQL utiliza um volume persistente e é acessível pela porta local 5434. Sem `DATABASE_URL`, a CLI importa e consulta os dados em memória.
+O PostgreSQL usa volume persistente e porta padrão 5434, parametrizável com FL_PG_PORT. O comando legado pode rodar sem banco; reconcile exige DATABASE_URL.
 
-## Exemplo prático
+## Exemplo legado
 
 Conteúdo de um CSV:
 
@@ -186,14 +155,26 @@ O mesmo conteúdo JSON:
 
 Após a importação com PostgreSQL, a saída informa que duas transações foram persistidas. Digite `T1` no terminal para consultar o registro importado. A busca interativa usa a lista em memória do arquivo atual.
 
-Para adicionar um formato, implemente `ImportadorTransacoes` e registre o importador em [META-INF/services](src/main/resources/META-INF/services/app.ImportadorTransacoes).
+## Conciliar dois snapshots
+
+Com PostgreSQL disponível, execute `mvn compile dependency:build-classpath -Dmdep.outputFile=target/cp.txt` e defina no shell `run_ledger() { java -cp "target/classes:$(cat target/cp.txt)" app.LeitorTransacoes "$@"; }`. Rode `run_ledger reconcile --external examples/extrato.csv --internal examples/interno.json --out target/conciliacao.json`. Depois obtenha runId com `jq -r .runId target/conciliacao.json`, repita a conciliação para outro arquivo e compare com `cmp`; recupere com `run_ledger report --run "$run_id" --out target/recuperada.json`.
+
+Para listar execuções disponíveis, use `run_ledger runs` (20 mais recentes) ou `run_ledger runs --limit 50` (1–100). A saída continua sendo um array JSON com somente `runId`, `createdAt` UTC, `previousRunId` e `ruleVersion`. Para buscar a página anterior, passe o UUID da última linha recebida: `run_ledger runs --limit 50 --before UUID`; a âncora não aparece na página seguinte. A ordenação usa `created_at DESC, id DESC`, então páginas não repetem nem perdem execuções quando timestamps empatam. Uma página sem resultados retorna `[]`. Use um UUID listado em `run_ledger report --run UUID --out arquivo.json`. O comando `runs` consulta `runs` em modo somente leitura, resolve âncora e página no mesmo snapshot e não cria nem migra schema. UUID malformado retorna `INVALID_INPUT`; UUID válido ausente retorna `RUN_NOT_FOUND`; falha de banco/schema retorna `RUNS_UNAVAILABLE`, sem detalhes internos.
+
+O caso sintético cobre vínculo explícito, diferenças de valor/moeda, ausências, ambiguidade, duplicata idêntica e linha inválida. O relatório esperado contém nove itens. O mesmo par reutiliza o run; uma correção de um arquivo passa `--previous RUN_UUID`.
+
+Para comparar uma correção com o run indicado em `previous_run`, execute `run_ledger compare --run UUID`. A resposta informa `previousNet`, `currentNet` e `delta` como strings decimais exatas, por lado e moeda; uma combinação ausente em um dos runs vale zero. O comando é somente leitura e usa um snapshot consistente. Um run inexistente retorna `RUN_NOT_FOUND`; um run sem predecessor retorna `PREVIOUS_RUN_NOT_FOUND`.
+
+Para adicionar um formato legado, implemente `ImportadorTransacoes` e registre o importador em [META-INF/services](src/main/resources/META-INF/services/app.ImportadorTransacoes).
 
 ## Testes e integração contínua
 
-Os [17 testes do leitor](src/test/java/app/LeitorTransacoesTest.java) verificam a descoberta de importadores, importação de CSV e JSON, busca, regras de campos e precisão monetária. O [teste JDBC](src/test/java/app/TransactionStoreTest.java) verifica persistência e atualização por ID no PostgreSQL.
+Os testes puros cobrem importadores legados, validação nova e associação. BatchStoreTest e ReconcileIntegrationTest exercitam a persistência PostgreSQL; o ambiente precisa fornecer DATABASE_URL e não pode pular esses testes.
 
-O [GitHub Actions](https://github.com/PataroLucas/fluxoledger/actions) sobe o banco com Docker Compose e executa `mvn verify` em pushes e pull requests.
+O [GitHub Actions](https://github.com/PataroLucas/fluxoledger/actions) usa Java 17 e 21 e executa `mvn clean verify` com PostgreSQL descartável em pushes e pull requests. O fluxo exige os testes de persistência, conciliação, paginação e comparação e disponibiliza o JAR compilado como artefato. Para rodar a CLI a partir de classes ou do JAR, inclua as dependências Maven no classpath.
 
 ## Escopo do protótipo
 
-Projeto educacional, com arquivos de exemplo sintéticos. A versão atual executa importação, validação e consulta por linha de comando. A conciliação completa entre fontes, relatórios de divergências e uma API HTTP estão previstos para evoluções futuras. O projeto não executa operações financeiras reais.
+Projeto educacional com arquivos sintéticos. Regras de associação têm versão explícita e preservam resultados anteriores. Sem vínculo seguro, não há associação por valor ou proximidade. Não são executadas operações financeiras reais.
+
+O leitor JSON de conciliação na versão 2 preserva os decimais originais, rejeita chaves repetidas e conteúdo adicional após o documento. Um JSON importado pela versão 1 gera novo lote na primeira leitura pela versão 2. As leituras seguintes reutilizam o novo lote. Use `report --run` com o identificador antigo para recuperar a decisão anterior. O CSV permanece na versão 1.
