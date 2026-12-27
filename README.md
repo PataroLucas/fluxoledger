@@ -12,7 +12,7 @@ CLI Java 17 para importar transações e conciliar snapshots independentes de ex
 2. **Conciliar.** O motor procura primeiro o vínculo explícito pelo ID externo. Quando ele não é informado, tenta uma associação única por referência, data e tipo. O relatório identifica correspondências, diferenças, ausências, ambiguidades e duplicatas.
 3. **Consultar e corrigir.** Cada execução tem um UUID. A CLI pode listar execuções, recuperar o relatório armazenado ou comparar uma correção vinculada com sua predecessora. O mesmo par de arquivos reutiliza a execução existente.
 
-![Fluxo visual de importação e persistência de transações financeiras](docs/importacao.svg)
+![Conciliação de extrato CSV e ERP JSON, com armazenamento em PostgreSQL e comandos para listar, recuperar e comparar execuções](docs/importacao.svg)
 
 As entradas de demonstração são sintéticas: [extrato CSV](examples/extrato.csv) e [ERP JSON](examples/interno.json). Um arquivo estruturalmente inválido interrompe a execução. Uma linha legível com campo inválido aparece como `INVALID` no relatório. A CLI também aceita o modo legado de um único arquivo, com busca interativa por ID.
 
@@ -112,26 +112,18 @@ Com `DATABASE_URL` configurada, o mesmo modo legado persiste o arquivo por ID em
 
 ```mermaid
 flowchart TB
-    file["Arquivo CSV ou JSON"] --> cli["LeitorTransacoes · CLI"]
-    subgraph java["Aplicação Java"]
-        direction TB
-        cli --> loader["ServiceLoader · comando legado"]
-        cli -->|"reconcile"| reader["LeitorLote · valida cada linha"]
-        loader -->|"CSV/JSON legado"| legacy["TransactionStore"]
-        reader --> domain["Conciliador determinístico"]
-        domain --> batches["BatchStore · lotes e linhas"]
-        domain --> results["ReconcileStore · runs, itens e totais"]
-    end
-    subgraph compose["Docker Compose"]
-        db[("PostgreSQL 17")]
-        data[("Volume persistente")]
-        db --- data
-    end
-    legacy -->|"UPSERT legado por ID"| db
-    batches --> db
-    results --> db
-    reader -.->|"Arquivo estruturalmente inválido"| invalid["Interromper importação"]
-    results -.->|"Falha SQL"| rollback["ROLLBACK"]
+    cli["CLI · LeitorTransacoes"]
+    external["Extrato CSV e ERP JSON"] --> reader
+    cli -->|"reconcile"| reader["LeitorLote · validação por linha"]
+    reader --> reconcile["Conciliador · vínculos e divergências"]
+    reconcile --> stores["BatchStore e ReconcileStore"]
+    cli -->|"runs, report e compare"| queries["Consulta por execução"]
+    cli -->|"Arquivo único"| legacy["ServiceLoader · importação legada"]
+    legacy --> search["Busca em memória"]
+    legacy -->|"Com DATABASE_URL"| store["TransactionStore"]
+    stores -->|"Lotes, decisões e totais"| db[("PostgreSQL 17 · Docker Compose")]
+    queries -->|"Histórico, relatórios e líquidos"| db
+    store -->|"Atualização por ID"| db
 ```
 
 | Componente | Responsabilidade |
@@ -150,6 +142,7 @@ Os registros imutáveis de Java separam uma transação de um lançamento de ref
 
 ```mermaid
 classDiagram
+    direction LR
     class Identificavel {
         <<interface>>
         +id() String
@@ -172,26 +165,70 @@ classDiagram
         DEPOSITO
     }
     class Divergencia {
-        Transacao transacao
-        Lancamento lancamento
         +diferenca() BigDecimal
     }
     Identificavel <|.. Transacao
     Identificavel <|.. Lancamento
-    Transacao --> TipoTransacao
-    Divergencia --> Transacao
-    Divergencia --> Lancamento
+    Transacao --> TipoTransacao : tipo
+    Divergencia --> Transacao : extrato
+    Divergencia --> Lancamento : ERP
 ```
 
 A tabela legada transactions mantém a semântica de atualização por ID, isolada do novo fluxo. Novas tabelas batches, batch_rows, runs, results, result_members e run_totals guardam cada lado e a decisão versionada.
 
 ```mermaid
 erDiagram
+    BATCHES ||--o{ BATCH_ROWS : contém
+    BATCHES ||--o{ RUNS : extrato
+    BATCHES ||--o{ RUNS : ERP
+    RUNS o|--o{ RUNS : precede
+    RUNS ||--o{ RESULTS : decide
+    RUNS ||--o{ RUN_TOTALS : totaliza
+    RESULTS ||--o{ RESULT_MEMBERS : inclui
+    BATCH_ROWS ||--o{ RESULT_MEMBERS : referencia
+
+    BATCHES {
+        uuid id PK
+        text source "EXTERNAL ou INTERNAL"
+        char digest
+        int parser_version
+    }
+    BATCH_ROWS {
+        uuid batch_id PK, FK
+        int position PK
+        text status
+    }
+    RUNS {
+        uuid id PK
+        uuid external_batch FK
+        uuid internal_batch FK
+        uuid previous_run FK
+        int rule_version
+        jsonb report_json
+    }
+    RESULTS {
+        uuid run_id PK, FK
+        int ordinal PK
+        text status
+        text match_method
+    }
+    RESULT_MEMBERS {
+        uuid run_id PK, FK
+        uuid batch_id PK, FK
+        int position PK, FK
+        int ordinal FK
+    }
+    RUN_TOTALS {
+        uuid run_id PK, FK
+        text side PK
+        char currency PK
+        numeric net
+    }
     TRANSACTIONS {
         text id PK
         text kind "SAQUE ou DEPOSITO"
-        numeric amount "Valor positivo"
-        char currency "Código ISO de 3 caracteres"
+        numeric amount
+        char currency
     }
 ```
 
